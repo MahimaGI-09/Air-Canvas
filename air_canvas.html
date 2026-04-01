@@ -1,0 +1,353 @@
+<!DOCTYPE html>
+<html>
+
+<head>
+    <meta charset="UTF-8">
+    <title>Air Canvas</title>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js"></script>
+    <style>
+        * {
+            margin: 0;
+            box-sizing: border-box;
+        }
+
+        body {
+            background: #0a0a0f;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            min-height: 100vh;
+            padding: 1rem;
+            font-family: monospace;
+            color: #fff;
+        }
+
+        h1 {
+            margin-bottom: 0.75rem;
+            font-size: 1.3rem;
+            letter-spacing: 2px;
+        }
+
+        .controls {
+            display: flex;
+            gap: 10px;
+            margin-bottom: 0.75rem;
+            flex-wrap: wrap;
+            align-items: center;
+        }
+
+        .swatch {
+            width: 30px;
+            height: 30px;
+            border-radius: 50%;
+            border: 3px solid transparent;
+            cursor: pointer;
+            transition: transform 0.1s;
+        }
+
+        .swatch:hover {
+            transform: scale(1.15);
+        }
+
+        .swatch.active {
+            border-color: #fff;
+        }
+
+        .container {
+            position: relative;
+            width: 640px;
+            max-width: 100%;
+            background: #111;
+            border-radius: 12px;
+            overflow: hidden;
+        }
+
+        #vid {
+            display: none;
+        }
+
+        #mainCanvas {
+            display: block;
+            width: 100%;
+            border-radius: 12px;
+        }
+
+        .badge {
+            position: absolute;
+            top: 10px;
+            font-size: 12px;
+            padding: 4px 12px;
+            border-radius: 99px;
+            background: rgba(0, 0, 0, 0.65);
+            pointer-events: none;
+        }
+
+        #statusBadge {
+            right: 10px;
+            color: #aaa;
+        }
+
+        #modeBadge {
+            left: 10px;
+            color: #4dff88;
+            display: none;
+        }
+
+        button.ctrl {
+            background: rgba(255, 255, 255, 0.08);
+            border: 1px solid rgba(255, 255, 255, 0.2);
+            color: #fff;
+            padding: 5px 14px;
+            border-radius: 8px;
+            cursor: pointer;
+            font-family: monospace;
+            font-size: 13px;
+        }
+
+        button.ctrl:hover {
+            background: rgba(255, 255, 255, 0.15);
+        }
+
+        label {
+            font-size: 12px;
+            color: #aaa;
+            display: flex;
+            align-items: center;
+            gap: 6px;
+        }
+
+        .hint {
+            font-size: 12px;
+            color: #444;
+            margin-top: 8px;
+        }
+    </style>
+</head>
+
+<body>
+
+    <h1>✋ AIR CANVAS</h1>
+
+    <div class="controls">
+        <button class="swatch active" style="background:#ff4d4d" onclick="setColor('#ff4d4d',this)"></button>
+        <button class="swatch" style="background:#4daaff" onclick="setColor('#4daaff',this)"></button>
+        <button class="swatch" style="background:#4dff88" onclick="setColor('#4dff88',this)"></button>
+        <button class="swatch" style="background:#ffdd4d" onclick="setColor('#ffdd4d',this)"></button>
+        <button class="swatch" style="background:#ff4ddd" onclick="setColor('#ff4ddd',this)"></button>
+        <button class="swatch" style="background:#fff;border-color:#333" onclick="setColor('#ffffff',this)"></button>
+        <label>
+            size
+            <input type="range" min="3" max="40" value="8" id="sizeSlider"
+                oninput="brushSize=+this.value; document.getElementById('sizeVal').textContent=this.value">
+            <span id="sizeVal">8</span>
+        </label>
+        <button class="ctrl" onclick="clearDrawing()">clear</button>
+    </div>
+
+    <div class="container">
+        <video id="vid" autoplay playsinline muted></video>
+        <canvas id="mainCanvas"></canvas>
+        <div class="badge" id="statusBadge">loading...</div>
+        <div class="badge" id="modeBadge">drawing</div>
+    </div>
+
+    <p class="hint">☝ index only = draw &nbsp;|&nbsp; ✊ fist = stop &nbsp;|&nbsp; 🤏 pinch = erase</p>
+
+    <script>
+        const vid = document.getElementById('vid');
+        const canvas = document.getElementById('mainCanvas');
+        const ctx = canvas.getContext('2d');
+
+        const W = 640, H = 480;
+        canvas.width = W;
+        canvas.height = H;
+
+        // Persistent off-screen layer — strokes live here forever
+        const drawLayer = document.createElement('canvas');
+        drawLayer.width = W;
+        drawLayer.height = H;
+        const dctx = drawLayer.getContext('2d');
+
+        let brushColor = '#ff4d4d';
+        let brushSize = 8;
+        let lastX = null, lastY = null;
+
+        function setColor(c, el) {
+            brushColor = c;
+            document.querySelectorAll('.swatch').forEach(s => s.classList.remove('active'));
+            el.classList.add('active');
+        }
+
+        function clearDrawing() {
+            dctx.clearRect(0, 0, W, H);
+        }
+
+        function fingerUp(lm, tip, pip) {
+            return lm[tip].y < lm[pip].y;
+        }
+
+        let currentLandmarks = null;
+
+        function onResults(results) {
+            currentLandmarks = results.multiHandLandmarks?.length
+                ? results.multiHandLandmarks[0]
+                : null;
+        }
+
+        function renderLoop() {
+            requestAnimationFrame(renderLoop);
+
+            // Draw mirrored video frame
+            ctx.save();
+            ctx.translate(W, 0);
+            ctx.scale(-1, 1);
+            ctx.drawImage(vid, 0, 0, W, H);
+            ctx.restore();
+
+            // Composite persistent drawing on top of video
+            ctx.drawImage(drawLayer, 0, 0);
+
+            if (!currentLandmarks) {
+                lastX = null; lastY = null;
+                document.getElementById('modeBadge').style.display = 'none';
+                return;
+            }
+
+            const lm = currentLandmarks;
+
+            // Mirror X to match the flipped video
+            const mx = p => (1 - p.x) * W;
+            const my = p => p.y * H;
+
+            // Draw hand skeleton
+            ctx.strokeStyle = 'rgba(255,255,255,0.3)';
+            ctx.lineWidth = 1;
+            HAND_CONNECTIONS.forEach(([a, b]) => {
+                ctx.beginPath();
+                ctx.moveTo(mx(lm[a]), my(lm[a]));
+                ctx.lineTo(mx(lm[b]), my(lm[b]));
+                ctx.stroke();
+            });
+
+            // Draw landmark dots
+            lm.forEach(p => {
+                ctx.beginPath();
+                ctx.arc(mx(p), my(p), 3, 0, Math.PI * 2);
+                ctx.fillStyle = 'rgba(255,255,255,0.7)';
+                ctx.fill();
+            });
+
+            // Gesture detection
+            const indexUp = fingerUp(lm, 8, 6);
+            const middleUp = fingerUp(lm, 12, 10);
+            const ringUp = fingerUp(lm, 16, 14);
+            const pinkyUp = fingerUp(lm, 20, 18);
+            const pinching = Math.hypot(lm[8].x - lm[4].x, lm[8].y - lm[4].y) < 0.07;
+            const fist = !indexUp && !middleUp && !ringUp && !pinkyUp;
+
+            // Fingertip position (mirrored)
+            const tx = mx(lm[8]);
+            const ty = my(lm[8]);
+
+            // Cursor ring at fingertip
+            ctx.beginPath();
+            ctx.arc(tx, ty, brushSize / 2 + 6, 0, Math.PI * 2);
+            ctx.strokeStyle = brushColor;
+            ctx.lineWidth = 2;
+            ctx.stroke();
+
+            const mb = document.getElementById('modeBadge');
+
+            if (fist) {
+                lastX = null; lastY = null;
+                mb.style.display = 'none';
+                return;
+            }
+
+            if (pinching) {
+                mb.textContent = '⌫ erasing';
+                mb.style.color = '#ffdd4d';
+                mb.style.display = 'block';
+                // Erase on persistent layer
+                dctx.save();
+                dctx.globalCompositeOperation = 'destination-out';
+                dctx.beginPath();
+                dctx.arc(tx, ty, 28, 0, Math.PI * 2);
+                dctx.fill();
+                dctx.restore();
+                lastX = tx; lastY = ty;
+                return;
+            }
+
+            if (indexUp && !middleUp) {
+                mb.textContent = '✏ drawing';
+                mb.style.color = '#4dff88';
+                mb.style.display = 'block';
+
+                if (lastX !== null) {
+                    // Draw stroke onto the PERSISTENT off-screen layer
+                    dctx.beginPath();
+                    dctx.moveTo(lastX, lastY);
+                    dctx.lineTo(tx, ty);
+                    dctx.strokeStyle = brushColor;
+                    dctx.lineWidth = brushSize;
+                    dctx.lineCap = 'round';
+                    dctx.lineJoin = 'round';
+                    dctx.stroke();
+                }
+                lastX = tx;
+                lastY = ty;
+            } else {
+                lastX = null; lastY = null;
+                mb.style.display = 'none';
+            }
+        }
+
+        async function start() {
+            const sb = document.getElementById('statusBadge');
+            sb.textContent = 'requesting camera...';
+            try {
+                const stream = await navigator.mediaDevices.getUserMedia({
+                    video: { width: W, height: H, facingMode: 'user' }
+                });
+                vid.srcObject = stream;
+                await new Promise(r => { vid.onloadedmetadata = r; });
+                vid.play();
+
+                sb.textContent = 'loading model...';
+
+                const hands = new Hands({
+                    locateFile: f => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${f}`
+                });
+                hands.setOptions({
+                    maxNumHands: 1,
+                    modelComplexity: 1,
+                    minDetectionConfidence: 0.7,
+                    minTrackingConfidence: 0.7
+                });
+                hands.onResults(onResults);
+
+                const cam = new Camera(vid, {
+                    onFrame: async () => { await hands.send({ image: vid }); },
+                    width: W, height: H
+                });
+                cam.start();
+
+                sb.textContent = 'ready ✓';
+                sb.style.color = '#4dff88';
+
+                renderLoop();
+            } catch (e) {
+                sb.textContent = 'camera denied ✗';
+                sb.style.color = '#ff4d4d';
+                console.error(e);
+            }
+        }
+
+        start();
+    </script>
+</body>
+
+</html>
